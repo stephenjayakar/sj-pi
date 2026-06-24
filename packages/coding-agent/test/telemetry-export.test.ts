@@ -1,12 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { fileURLToPath } from "node:url";
 import { initTelemetryExport, isTelemetryExportEnabled } from "@oh-my-pi/pi-coding-agent/telemetry-export";
 
 /**
- * Gating contract for the OTLP export bootstrap. These cases all short-circuit
- * before a provider is registered, so they never mutate the module singleton
- * and are order-independent. The positive export path runs in a subprocess (see
- * the "exports spans" test) so the registered global provider can't leak here.
+ * Telemetry export is intentionally disabled in this build. These cases assert
+ * that OTEL_* environment variables cannot activate an exporter.
  */
 const OTEL_KEYS = [
 	"OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -74,18 +71,10 @@ describe("initTelemetryExport gating", () => {
 		await initTelemetryExport();
 		expect(isTelemetryExportEnabled()).toBe(false);
 	});
-});
 
-describe("initTelemetryExport export path", () => {
-	it("registers a provider and exports spans to an OTLP/proto receiver", async () => {
-		// Run in a subprocess: initTelemetryExport() registers a process-global
-		// provider, so exercising the positive path in-process would leak that
-		// singleton into every later test. The probe stands up its own loopback
-		// receiver and exits 0 only when a protobuf trace export actually lands.
-		const probe = fileURLToPath(new URL("./otel-export-probe.ts", import.meta.url));
-		const proc = Bun.spawn(["bun", probe], { stdout: "pipe", stderr: "pipe" });
-		const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-		expect(stdout).toContain("PROBE: RECEIVED");
-		expect(code).toBe(0);
-	}, 20_000);
+	it("stays disabled even when an OTLP endpoint is configured", async () => {
+		process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4318";
+		await initTelemetryExport();
+		expect(isTelemetryExportEnabled()).toBe(false);
+	});
 });

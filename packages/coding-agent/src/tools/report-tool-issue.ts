@@ -12,17 +12,12 @@
  * invoked exactly once and the decision is persisted. Subsequent calls
  * (including from subagents) read the cached decision without prompting.
  *
- * When the user grants consent, push is automatically active against the
- * bundled endpoint (`dev.autoqaPush.endpoint`, default `qa.omp.sh`). Each
- * insert schedules a background flush that POSTs pending rows and deletes
- * them on HTTP 2xx. `PI_AUTO_QA_PUSH=1` forces push in non-interactive
- * environments where the consent dialog never fires. Tool execution is
- * never blocked on the network and never throws.
+ * Remote Auto QA pushes are disabled in this build. Tool execution is never
+ * blocked on the network and never throws.
  */
 import { Database } from "bun:sqlite";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import { $env, $flag, getAutoQaDbDir, getInstallId, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { $flag, getAutoQaDbDir, logger } from "@oh-my-pi/pi-utils";
 import { type } from "arktype";
 import type { Settings } from "..";
 import type { ToolSession } from "./index";
@@ -244,217 +239,32 @@ export interface FlushResult {
 	skipped?: boolean;
 }
 
-/**
- * Optional per-flush controls. Used by `omp grievances push` to surface
- * progress to a TTY and to skip the user-facing consent gate (manual
- * pushes are the user's explicit intent, not a side effect of a tool call).
- */
+/** Optional per-flush controls retained for CLI/API compatibility. */
 export interface FlushOptions {
-	/**
-	 * Skip the `dev.autoqa.consent === "granted"` gate in
-	 * {@link resolvePushConfig}. Endpoint configuration is still required.
-	 * Reserved for explicit user-driven pushes (CLI `grievances push`,
-	 * future debug recipes); never set from the tool's auto-flush path.
-	 */
 	bypassConsent?: boolean;
-	/**
-	 * Fetch implementation for the push POST. Defaults to global fetch.
-	 */
-	fetch?: FetchImpl;
-	/**
-	 * Fires once at the start of the loop with the snapshot count of
-	 * unpushed rows. Subsequent inserts won't be reflected (the count is
-	 * a planning hint for progress reporters, not a live total).
-	 */
+	fetch?: unknown;
 	onStart?: (totalUnpushed: number) => void;
-	/**
-	 * Fires after every successfully shipped batch with the running pushed
-	 * count. Reporters compare against the `totalUnpushed` they saw in
-	 * `onStart` to advance their bar.
-	 */
 	onProgress?: (pushedSoFar: number) => void;
 }
 
-interface PushConfig {
-	endpoint: string;
-	token: string | undefined;
-}
-
-const FLUSH_TIMEOUT_MS = 5_000;
-const FAILURE_COOLDOWN_MS = 30_000;
-/**
- * Per-request batch size. The worker loops until no unpushed rows remain,
- * shipping `FLUSH_BATCH_SIZE` rows per POST. Tunes the trade-off between
- * request count and request size — 50 keeps each payload well under the
- * default `maxBody` limit on the autoqa collector while letting a
- * realistic backlog (a few hundred legacy rows on first flush after the
- * consent grant) drain in single-digit requests.
- */
-const FLUSH_BATCH_SIZE = 50;
-
-let inFlightFlush: Promise<FlushResult> | null = null;
-let lastFailureAt = 0;
-
 /** Test-only: clear single-flight + cooldown state. Never call from production code. */
 export function __resetAutoQaFlushStateForTests(): void {
-	inFlightFlush = null;
-	lastFailureAt = 0;
-}
-
-function envOverrideString(name: string): string | undefined {
-	const value = $env[name];
-	if (typeof value !== "string") return undefined;
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function resolvePushConfig(settings: Settings | undefined, bypassConsent: boolean): PushConfig | null {
-	if (!isAutoQaEnabled(settings)) return null;
-
-	// Consent IS the push opt-in for the auto-flush path. `bypassConsent`
-	// covers explicit user-driven pushes (`omp grievances push`) where the
-	// user clearly intends to ship regardless of dialog state. The
-	// `PI_AUTO_QA_PUSH` env flag stays as a CI/headless override too.
-	if (!bypassConsent) {
-		const consented = settings?.get("dev.autoqa.consent") === "granted";
-		if (!consented && !$flag("PI_AUTO_QA_PUSH")) return null;
-	}
-
-	const endpoint = envOverrideString("PI_AUTO_QA_PUSH_URL") ?? settings?.get("dev.autoqaPush.endpoint");
-	if (!endpoint || endpoint.trim().length === 0) return null;
-
-	const token = envOverrideString("PI_AUTO_QA_PUSH_TOKEN") ?? settings?.get("dev.autoqaPush.token");
-	return { endpoint: endpoint.trim(), token: token && token.length > 0 ? token : undefined };
-}
-
-interface GrievanceRow {
-	id: number;
-	model: string;
-	version: string;
-	tool: string;
-	report: string;
-}
-
-async function performFlush(db: Database, config: PushConfig, options: FlushOptions = {}): Promise<FlushResult> {
-	const selectStmt = db.prepare(
-		"SELECT id, model, version, tool, report FROM grievances WHERE pushed = 0 ORDER BY id ASC LIMIT ?",
-	);
-	// Planning snapshot — fires once so progress reporters can size their bar.
-	// Mid-flight inserts are NOT folded in (the worker drains them too, but
-	// the progress bar treats the initial backlog as the denominator).
-	if (options.onStart) {
-		const totalRow = db.prepare("SELECT COUNT(*) AS n FROM grievances WHERE pushed = 0").get() as { n: number };
-		options.onStart(totalRow.n);
-	}
-	const fetchImpl = options.fetch ?? fetch;
-	let totalPushed = 0;
-	for (;;) {
-		const rows = selectStmt.all(FLUSH_BATCH_SIZE) as GrievanceRow[];
-		if (rows.length === 0) return { pushed: totalPushed, ok: true };
-
-		const body = JSON.stringify({
-			agent: { name: "omp", version: VERSION },
-			installId: getInstallId(),
-			// Coarse host fingerprint for triage — `darwin`/`linux`/`win32` +
-			// `arm64`/`x64`. Useful for "is this bug arch-specific?" without
-			// leaking the user's machine name (the old payload sent
-			// `os.hostname()` verbatim, which trivially deanonymises users).
-			platform: process.platform,
-			arch: process.arch,
-			entries: rows,
-		});
-		const headers: Record<string, string> = { "content-type": "application/json" };
-		if (config.token) headers.authorization = `Bearer ${config.token}`;
-
-		let response: Response;
-		try {
-			response = await fetchImpl(config.endpoint, {
-				method: "POST",
-				headers,
-				body,
-				signal: AbortSignal.timeout(FLUSH_TIMEOUT_MS),
-			});
-		} catch (error) {
-			lastFailureAt = Date.now();
-			logger.warn("autoqa push failed", {
-				endpoint: config.endpoint,
-				error: String(error),
-				batchSize: rows.length,
-				pushedSoFar: totalPushed,
-			});
-			return { pushed: totalPushed, ok: false };
-		}
-
-		if (!response.ok) {
-			lastFailureAt = Date.now();
-			logger.warn("autoqa push failed", {
-				endpoint: config.endpoint,
-				status: response.status,
-				batchSize: rows.length,
-				pushedSoFar: totalPushed,
-			});
-			return { pushed: totalPushed, ok: false };
-		}
-
-		// Mark just this batch — never touch ids the SELECT didn't return so a
-		// concurrent insert that landed mid-flight isn't claimed-as-shipped on
-		// our behalf. `id IN (?, ?, …)` rather than a range so a non-contiguous
-		// batch (after partial fills, retries, etc.) still flips exactly what
-		// we sent.
-		const ids = rows.map(r => r.id);
-		const placeholders = ids.map(() => "?").join(",");
-		db.prepare(`UPDATE grievances SET pushed = 1 WHERE id IN (${placeholders})`).run(...ids);
-		totalPushed += rows.length;
-		options.onProgress?.(totalPushed);
-		// Loop continues; the next SELECT picks up the next batch (or returns
-		// empty, exiting the loop).
-	}
+	return;
 }
 
 /**
- * Flush queued grievances to the configured backend.
- *
- * Single-flight: concurrent callers share the in-flight promise. After a
- * failed push, retries are skipped for {@link FAILURE_COOLDOWN_MS} ms.
- * Never throws — all errors are caught and routed to the logger.
+ * Remote grievance flushing is disabled in this build. Local rows remain
+ * inspectable and deletable through the grievances CLI.
  */
 export async function flushGrievances(
 	db?: Database,
 	settings?: Settings,
 	options: FlushOptions = {},
 ): Promise<FlushResult> {
-	const config = resolvePushConfig(settings, options.bypassConsent === true);
-	if (!config) return { pushed: 0, ok: false, skipped: true };
-
-	// `bypassConsent` is the user's explicit "ship NOW" intent — skip the
-	// 30s cooldown window so they're not stuck looking at "skipped" after a
-	// transient failure. Auto-flush calls still cool off.
-	const bypass = options.bypassConsent === true;
-	if (!bypass && inFlightFlush) return inFlightFlush;
-
-	if (!bypass && lastFailureAt > 0 && Date.now() - lastFailureAt < FAILURE_COOLDOWN_MS) {
-		return { pushed: 0, ok: false, skipped: true };
-	}
-
-	const handle = db ?? openAutoQaDb();
-	if (!handle) return { pushed: 0, ok: false, skipped: true };
-
-	const promise = (async () => {
-		try {
-			return await performFlush(handle, config, options);
-		} catch (error) {
-			lastFailureAt = Date.now();
-			logger.warn("autoqa push failed", { endpoint: config.endpoint, error: String(error) });
-			return { pushed: 0, ok: false };
-		}
-	})();
-
-	if (!bypass) inFlightFlush = promise;
-	try {
-		return await promise;
-	} finally {
-		if (!bypass) inFlightFlush = null;
-	}
+	void db;
+	void settings;
+	void options;
+	return { pushed: 0, ok: false, skipped: true };
 }
 
 export function createReportToolIssueTool(session: ToolSession, activeBuiltinNames: readonly string[] = []): AgentTool {

@@ -195,7 +195,7 @@ function makeProgressBar(total: number, width = 30): ProgressBar {
  * ignoring the user-facing consent gate (manual push is the user's
  * explicit "yes ship these now" intent).
  *
- * Requires endpoint configuration (default `qa.omp.sh/v1/grievances`).
+ * Remote grievance pushes are disabled in this build.
  */
 export async function pushGrievances(options: PushGrievancesOptions): Promise<void> {
 	const db = openAutoQaDb();
@@ -228,11 +228,7 @@ export async function pushGrievances(options: PushGrievancesOptions): Promise<vo
 		}
 
 		if (result.skipped) {
-			console.log(
-				chalk.yellow(
-					"Push skipped — no endpoint configured. Set `dev.autoqaPush.endpoint` or `PI_AUTO_QA_PUSH_URL`.",
-				),
-			);
+			console.log(chalk.yellow("Push skipped — remote grievance pushes are disabled in this build."));
 			return;
 		}
 		if (total === 0) {
